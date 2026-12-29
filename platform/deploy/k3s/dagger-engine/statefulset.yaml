@@ -1,0 +1,121 @@
+# Persistent Dagger Engine (BuildKit) StatefulSet for k3s (cicd namespace)
+# Sized for single-node k3s (lopollo: 16 vCPU / 14.5Gi RAM / 1TB local-path storage).
+# Connects to local-path PVC to preserve BuildKit content-addressed cache across restarts.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dagger-engine-config
+  namespace: cicd
+  labels:
+    app.kubernetes.io/name: dagger-engine
+    app.kubernetes.io/part-of: dagforge
+data:
+  engine.json: |
+    {
+      "gc": {
+        "enabled": true,
+        "reservedSpace": "10GB",
+        "maxUsedSpace": "45GB",
+        "minFreeSpace": "10%"
+      },
+      "registries": {
+        "harbor-core.harbor.svc.cluster.local": {
+          "http": true,
+          "insecure": true
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dagger-engine
+  namespace: cicd
+  labels:
+    app.kubernetes.io/name: dagger-engine
+    app.kubernetes.io/part-of: dagforge
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: dagger-engine
+  ports:
+    - name: grpc
+      port: 1234
+      targetPort: 1234
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: dagger-engine
+  namespace: cicd
+  labels:
+    app.kubernetes.io/name: dagger-engine
+    app.kubernetes.io/part-of: dagforge
+spec:
+  serviceName: dagger-engine
+  replicas: 1
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dagger-engine
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dagger-engine
+        app.kubernetes.io/part-of: dagforge
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: dagger-engine
+          image: registry.dagger.io/engine:v0.16.3
+          args:
+            - "--addr"
+            - "tcp://0.0.0.0:1234"
+            - "--addr"
+            - "unix:///var/run/buildkit/buildkitd.sock"
+            - "--config"
+            - "/etc/dagger/engine.json"
+          securityContext:
+            privileged: true
+          ports:
+            - name: grpc
+              containerPort: 1234
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "4000m"
+              memory: "3Gi"
+          readinessProbe:
+            exec:
+              command:
+                - dagger-engine
+                - --version
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          volumeMounts:
+            - name: dagger-cache
+              mountPath: /var/lib/dagger
+            - name: dagger-config
+              mountPath: /etc/dagger/engine.json
+              subPath: engine.json
+              readOnly: true
+      volumes:
+        - name: dagger-config
+          configMap:
+            name: dagger-engine-config
+  volumeClaimTemplates:
+    - metadata:
+        name: dagger-cache
+        labels:
+          app.kubernetes.io/name: dagger-engine
+          app.kubernetes.io/part-of: dagforge
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 50Gi
